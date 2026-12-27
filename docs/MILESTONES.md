@@ -132,11 +132,42 @@ FPS avg ~59.9 · min ~52
 
 #### Ajustes posteriores (`1227-1833`)
 
-- **Depth Z16 → Z24S8** + `near/far = 2/8000`: elimina el z-fighting ("los polígonos se
-  reescanean" al mover la cámara) que aparecía por la baja precisión a la distancia de la celda.
+- **Depth Z16 → Z24S8** (`pitch = w*4`, clear `0xFFFFFF00`): más precisión de profundidad.
 - **Velocidad calzada con MWPSP**: 90 u/s → **150 u/s** (walk) y el sprint pasa de ×1.8 a
   **×2.25** (337.5 u/s), que son los valores reales de `walkSpeedFor`/`runSpeedFor`.
 - **L1/R1** ajustan la velocidad de caminata en vivo (debug, ±25 u/s, clamp 10–1500).
+
+Log de `1227-1833`: 145590 ms (~2m25s), 6545 frames, **0 WARN/ERROR/TIMEOUT**, salida
+limpia. Pero el usuario reportó que **de lejos el barco se veía normal y de cerca los
+polígonos se volvían locos**.
+
+#### Bug 4: los polígonos "se reescaneaban" al acercarse (`1227-1850`)
+
+No era z-fighting (eso empeora de lejos). Se reprodujo la proyección numéricamente sobre el
+`.cel` real en el host:
+
+```
+LEJOS  (646,-904,357)   tris=82894   tris con NDC disparatado = 0     maxNDC 1.0
+CERCA  surface          tris=32629   tris con NDC disparatado = 32    maxNDC 128.3
+CERCA  inside hull      tris=26955   tris con NDC disparatado = 0     maxNDC 17.0
+```
+
+Causa: se rechazaba el vértice con `w > 1.0f` pero **no se recortaba el triángulo**.
+Cualquier vértice con `w` pequeño y `x`/`y` grande producía NDC de centenas y el RSX
+rasterizaba un triángulo gigante que barre la pantalla. Quietos son siempre los mismos
+(estables); al moverte cambian de vértice cada frame → parpadeo.
+
+Fix: **recorte Sutherland–Hodgman contra los 6 planos del frustum** en clip-space antes de
+la división perspectiva, fan-triangulation del polígono convexo resultante (máx. 9 verts) y
+camino rápido para triángulos enteramente interiores.
+
+Verificado de nuevo sobre el `.cel` real:
+
+```
+LEJOS   tris=82894  recortados=0      fueraNDC=0  maxNDC=0.9993
+CERCA   tris=33308  recortados=51492  fueraNDC=0  maxNDC=1.0000
+DENTRO  tris=28021  recortados=57599  fueraNDC=0  maxNDC=1.0000
+```
 
 ---
 

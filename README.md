@@ -28,7 +28,7 @@ construido milestone a milestone y verificado en consola con telemetría agresiv
 - [Instalar en la consola](#instalar-en-la-consola)
 - [Telemetría](#telemetría)
 - [Roadmap](#roadmap)
-- [Assets y datos del juego](#assets-y-datos-del-juego)
+- [Datos del juego](#datos-del-juego)
 - [Créditos](#créditos)
 
 ---
@@ -55,7 +55,7 @@ verificado antes de añadir la siguiente capa. Nada de "port completo de golpe".
 
 ## Estado actual
 
-**Meta 5 completada y verificada en hardware real** (`v0.1`, build `1227-1759`).
+**Meta 5 completada y verificada en hardware real** (`v0.1`, builds `1227-1759` → `1227-1850`).
 
 | Meta | Contenido | Estado |
 |------|-----------|--------|
@@ -100,7 +100,7 @@ verificado antes de añadir la siguiente capa. Nada de "port completo de golpe".
 
 ---
 
-## Por qué es difícil (y cómo se résolvió)
+## Por qué es difícil (y cómo se resolvió)
 
 Esta sección es la parte interesante del port: **la mayoría del tiempo no se fue en gráficos,
 sino en que el RSX se cuelgue**.
@@ -176,6 +176,45 @@ Se verificó la corrección **numéricamente sobre el `.cel` real** antes de rec
 antes:  x(-0.57, 70.99)   y(-65.40, 43.64)   z(-67.2, 8.2)    ❌
 ahora:  z(0.64, 0.99)     geometría coherente                  ✅
 ```
+
+### 7. Los polígonos "se reescaneaban" al acercarse
+
+Síntoma exacto reportado desde la consola: **de lejos el barco se veía normal, de cerca los
+polígonos se volvían locos; quieto se mantenían, al moverse parecían re-escanearse.**
+
+No era z-fighting (eso empeora de lejos, no de cerca). Se reprodujo la proyección
+**numéricamente sobre el `.cel` real** en el host:
+
+| Cámara | tris visibles | tris con NDC disparatado |
+|--------|---------------|--------------------------|
+| Lejos `(646,-904,357)` | 82894 | **0** (maxNDC 1.0) |
+| Cerca de la superficie | 32629 | **32** (maxNDC **128**) |
+| Dentro del casco | 26955 | 0 (maxNDC 17) |
+
+La causa: se rechazaba el vértice con `w > 1.0f` pero **no se recortaba el triángulo**.
+Cualquier vértice con `w` pequeño y `x`/`y` grande producía NDC de centenas, y el RSX
+rasterizaba un triángulo gigante que barre la pantalla. Quietos son siempre los mismos
+(estables); al moverte cambian de vértice cada frame → parpadeo.
+
+**Solución:** recorte **Sutherland–Hodgman contra los 6 planos del frustum** en clip-space,
+antes de la división perspectiva, con fan-triangulation del polígono convexo resultante
+(máximo 9 vértices) y camino rápido para triángulos enteramente interiores:
+
+```
+near   f =  w - NEAR        left    f =  x + w
+far    f =  FAR - w         right   f =  w - x
+bottom f =  y + w           top     f =  w - y
+```
+
+Verificado de nuevo sobre el `.cel` real:
+
+```
+LEJOS   tris=82894  recortados=0      fueraNDC=0  maxNDC=0.9993
+CERCA   tris=33308  recortados=51492  fueraNDC=0  maxNDC=1.0000
+DENTRO  tris=28021  recortados=57599  fueraNDC=0  maxNDC=1.0000
+```
+
+`fueraNDC = 0` en todos los casos: ya ningún triángulo sale del rango `[-1, 1]`.
 
 ---
 
@@ -402,27 +441,333 @@ Campos útiles para diagnóstico:
 
 ---
 
-## Assets y datos del juego
+## Datos del juego
 
-**Este repositorio NO incluye datos del juego.**
+### ⚠️ Aviso legal — léelo antes de nada
 
-Los assets binarios (`pkgfiles/`) no se versionan. Para construir un PKG funcional necesitas
-colocarlos tú mismo en `pkgfiles/`:
+**Este repositorio NO incluye ni un solo byte de datos del juego**, y no debe incluirlos
+nunca. Los assets convertidos de *The Elder Scrolls III: Morrowind* contienen material con
+copyright de Bethesda Softworks / ZeniMax Media.
+
+- **Debes poseer una copia legítima del juego** para extraer los datos.
+- **Nunca** subas, compartas ni adjuntes a issues los datos convertidos, los `.pkg` con
+  datos dentro, ni capturas que los contengan.
+- El converter **lee tu instalación local como entrada**; no la modifica ni la versiona.
+- MWPSP / OpenMorrowind PS3 son proyectos de fans **no afiliados ni respaldados** por
+  Bethesda Softworks ni ZeniMax Media.
+
+Por eso `pkgfiles/` y la carpeta de datos de la consola están fuera de git (ver
+[`.gitignore`](.gitignore)).
+
+---
+
+### Qué necesitas
+
+| Requisito | Para qué |
+|-----------|----------|
+| **Morrowind** (juego base) | Fuente de los datos. Tribunal/Bloodmoon son opcionales |
+| **Python 3.10+** | Ejecuta el converter de MWPSP |
+| **MWPSP** (repo clonado) | Aporta `tools/convert/` y la lógica del juego |
+| Dependencias de Python | `python3 -m pip install -r requirements.txt` (dentro de MWPSP) |
+
+El converter resuelve `Morrowind.esm` y `Morrowind.bsa` a partir de la carpeta que apunte
+`MW3DS_MORROWIND_DIR` (la que contiene `Morrowind.ini` y `Data Files/`).
+
+---
+
+### Paso 1 — Convertir los datos
+
+Dentro del repo de **MWPSP**, apunta el converter a tu instalación y genera el paquete con
+el **perfil `psp`** (el que produce celdas `MWC1` y texturas `PTX1`, que es lo que consume
+este port):
+
+```sh
+# 1. Configura la ruta a tu Morrowind (no se sube a git)
+cp .env.example .env
+#    edita .env y pon:  MW3DS_MORROWIND_DIR=/ruta/a/tu/Morrowind
+
+# 2. Instala las dependencias del converter
+python3 -m pip install -r requirements.txt
+
+# 3. Convierte (perfil PSP = MWC1 + PTX1)
+MW3DS_PROFILE=psp MW3DS_OUT=out/psp-data \
+  python3 tools/convert/level.py --max-tex 128
+```
+
+Notas importantes:
+
+- El converter **siempre incluye** la nave de creación de personaje
+  (`imperial_prison_ship`) y la oficina de censo de Seyda Neen.
+- `--max-tex 128` es el valor por defecto y el recomendado: a 128 texels el set de
+  texturas de una celda urbana cabe junto con su geometría. Subirlo a 256/512 gasta memoria
+  y algunas texturas quedan aplazadas (se dibujan sin textura).
+- Las expansiones se convierten con `--tribunal` / `--bloodmoon`, pero el port está
+  validado contra el juego base.
+- **Movies Bink omitidas**: no hay decoder Bink, así que los vídeos no se convierten.
+- La salida va a `out/` (carpeta ignorada), **nunca** al repo.
+
+Si ya tienes un paquete convertido con texturas de 16 bits, puedes re-codificarlo in situ
+a PTX1 paletizado de 8 bits (la mitad de memoria):
+
+```sh
+python3 tools/convert/palettize.py <carpeta-de-datos>
+```
+
+---
+
+### Paso 2 — Qué contiene el paquete
+
+El resultado es un árbol de **~584 MB**. Esta es la estructura completa:
+
+```
+out/psp-data/
+├── manifest.json              ← OBLIGATORIO. Identifica el paquete (ver abajo)
+├── cell_entries.txt           nombre de celda → coordenadas (1128 entradas)
+├── distant.bin                "distant land": mallas lejanas del exterior (9.5 MB)
+├── map.ptx                    mapa mundial (PTX1)
+├── map_d0.ptx … map_d3.ptx    tiles de detalle del mapa
+│
+├── game.json                  celda inicial, lista de celdas, spawn, clima,
+│                              música, marcadores, quiz, levelup, mapa
+├── game_gmst.json             GMST: fminwalkspeed, fbaserunmultiplier, climas…
+├── game_objects_0…5.json      ítems, puertas, contenedores, NPCs, criaturas
+├── game_scripts_0…1.json      scripts locales/globales compilados
+├── game_dialogue_0…4.json     topics y respuestas pre-filtradas
+├── game_journal.json          entradas de diario de las misiones
+├── game_actors.json           actors / spawns
+├── game_races.json            razas (peso, atributos, habilidades)
+├── game_classes.json          clases y sus bonuses
+├── game_birthsigns.json       signos zodiacales (birthsigns)
+├── game_factions.json         facciones
+├── game_spells.json           hechizos y poderes
+├── game_voices.json           voces (Say / respuestas)
+├── game_firstperson.json      meshes de brazos/armas en primera persona
+├── game_ui.json               textos y layout de la interfaz
+├── game_ref_cells.json        en qué celdas aparece cada reference
+│
+├── cells/                     GEOMETRÍA DE LAS CELDAS  (67 MB, 822 ficheros)
+│   ├── 00/ … 3f/              shards por CRC32 del nombre & 63
+│   │   ├── <celda>.cel        MWC1 v10/v11 — vértices, triángulos, batches
+│   │   ├── <celda>.act        ACT1 — activadores, doors, containers
+│   │   ├── <celda>.json       metadatos de la celda (bounds, water, lights)
+│   │   ├── <celda>.aml        actor spawns de la celda
+│   │   └── <celda>.skl        skeletons
+│   └── actors/                shards de actors compartidos
+│
+├── tex/                       TEXTURAS DE MUNDO  (36 MB, 2617 .ptx)
+│   └── 00/ … 3f/              shards por CRC32 del nombre COMPLETO (con .ptx)
+│       └── tx_*.ptx           PTX1 v3, 8-bit paletizado (índices + CLUT)
+│
+├── snd/                       EFECTOS Y VOCES  (341 MB, 4225 .snd)
+│   └── 00/ … 3f/              shards por CRC32 del nombre completo
+│       └── *.snd              SND1 — PCM mono 16 bits
+│
+├── music/                     MÚSICA STREAMEDA  (102 MB, 15 .snd)
+│   ├── music_explore_*.snd    música de exploración
+│   ├── music_battle_*.snd     música de combate
+│   └── music_special_morrowind_title.snd
+│
+├── fp/                        PRIMERA PERSONA  (15 MB)
+│   ├── *.fpm                  meshes de brazos/armas (2363)
+│   └── skeletons.skl          skeleton de primera persona
+│
+├── ui/                        INTERFAZ  (3.5 MB, 187 .ptx)
+│   ├── font*.ptx              fuentes (gótica, daédrica, grande)
+│   ├── icons_0…12.ptx         iconos de atributos/habilidades
+│   ├── atlas.ptx, menu.ptx    atlas y menús
+│   ├── keyicons/              iconos de tecla (38)
+│   └── textures/              cursor, barras, menús (130)
+│
+└── art/                       ARTE  (9.6 MB, 135 ficheros)
+    ├── splash/                splash screens (11)
+    ├── book/, bookart/        libros y sus ilustraciones (14 + 34)
+    ├── magicitem/             arte de objetos mágicos (32)
+    ├── levelup/               subida de nivel (21)
+    ├── birthsign/             signos (13)
+    ├── water/                 texturas de agua (8)
+    ├── hud/                   HUD (1)
+    └── menu_morrowind.ptx     logo del menú
+```
+
+#### `manifest.json` — el paquete no arranca sin él
+
+```json
+{
+  "magic": "MWPSP",
+  "manifest_version": 1,
+  "profile": "psp",
+  "cell_format": "MWC1",
+  "cell_versions": [10, 11],
+  "texture_format": "PTX1",
+  "texture_version": 3,
+  "max_texture_edge": 128,
+  "audio_format": "SND1-PCM16"
+}
+```
+
+El runtime lo valida **antes** de cargar la base de datos: si falta, está corrupto, es de
+otro perfil o los valores salen de rango, **arranca en error** en vez de caer a un fallback
+silencioso. Si cambias el perfil de conversión, **regenera** el paquete.
+
+#### El sharding (por qué hay carpetas `00/`…`3f/`)
+
+Los ficheros se reparten en **64 subcarpetas** usando `CRC32(nombre) & 63`:
+
+```python
+shard = "%02x" % (zlib.crc32(nombre) & 63)
+```
+
+El detalle importa y es fácil de romper:
+
+| Carpeta | Se shardea con… | Ejemplo |
+|---------|-----------------|---------|
+| `cells/` | el **stem** (sin extensión) | `imperial_prison_ship` → `cells/02/` |
+| `tex/` | el nombre **completo con `.ptx`** | `tx_a_daedric_cuirass00.ptx` → `tex/00/` |
+| `snd/` | el nombre **completo con `.snd`** | `sound_vo_a_f_hit_af010.snd` → `snd/00/` |
+
+El motivo es de rendimiento: en FAT32 / Memory Stick escanear una carpeta con miles de
+ficheros para abrir uno es carísimo. 64 shards planos lo arreglan.
+
+#### Formatos que vas a encontrar
+
+| Ext | Formato | Contenido |
+|-----|---------|-----------|
+| `.cel` | **MWC1** v10/v11 | Geometría: batches, vértices cuantizados a int16, índices u16, colores RGBA |
+| `.act` | **ACT1** | Activadores, puertas, contenedores, traps |
+| `.aml` | — | Actor spawns de una celda |
+| `.skl` | — | Skeletons |
+| `.ptx` | **PTX1** v3 | Texturas. En el perfil PSP van **paletizadas a 8 bits** (índices + CLUT RGBA8888), la mitad de memoria que los formatos de 16 bits |
+| `.snd` | **SND1** | PCM mono 16 bits (efectos, voces y música) |
+| `.fpm` | — | Meshes de primera persona (brazos/armas) |
+| `.json` | **MWZ1** | JSON zlib-comprimido con cabecera propia (`"MWZ1"` + tamaño + datos) |
+| `distant.bin` | **MWD1** / MWZ1 | Distant land del exterior |
+
+> **Ojo con el endianess:** todo esto es **Little-Endian** (PC/PSP). El Cell es
+> **Big-Endian**, así que el port hace byte-swap explícito con
+> `__builtin_bswap16` / `__builtin_bswap32` en cada lectura. Olvidarlo produce bounds
+> absurdos o crashes.
+
+---
+
+### Paso 3 — Copiar los datos a la PS3
+
+El PKG **no lleva los datos del juego dentro** (serían ~584 MB y el PKG sería inmanejable).
+El ejecutable los espera en una carpeta aparte del HDD, separada del install:
+
+```
+/dev_hdd0/openmorrowindps3/
+```
+
+Es decir, la estructura del paquete convertido va tal cual bajo esa ruta:
+
+```
+/dev_hdd0/openmorrowindps3/
+├── manifest.json
+├── game.json
+├── cells/00/ … 3f/
+├── tex/00/ … 3f/
+├── snd/00/ … 3f/
+├── music/
+├── fp/
+├── ui/
+└── art/
+```
+
+Copia por FTP (anonimo) el árbol completo:
+
+```sh
+# con lftp (mirror recursivo, conserva la estructura)
+lftp -u anonymous,anonymous@ 192.168.x.x -e "
+  mirror --parallel 4 --reverse \
+    out/psp-data /dev_hdd0/openmorrowindps3 ; quit"
+```
+
+O por bloques si prefieres FTP a mano: sube `manifest.json` y `game*.json` primero, luego
+`cells/`, y después `tex/`, `snd/`, `music/`, `fp/`, `ui/`, `art/`.
+
+> **Consejo:** `snd/` (341 MB) y `music/` (102 MB) son lo más pesado y **no hacen falta
+> hasta la Meta 9** (audio). Para las metas 6–8 basta con `manifest.json`, `game*.json`,
+> `cells/`, `tex/`, `ui/` y `art/` — unos **120 MB** en vez de 584.
+
+#### Lo que sí va dentro del PKG
+
+Solo lo mínimo para que el ejecutable arranque y dibuje algo, en `pkgfiles/`:
 
 ```
 pkgfiles/
-├── ICON0.PNG          icono del XMB (480x272)
-├── PIC1.PNG           imagen de fondo (1920x1080)
+├── ICON0.PNG          icono del XMB (480x272, RGB)
+├── PIC1.PNG           imagen de fondo de la ficha (1920x1080, RGB)
 ├── SND0.AT3           sonido de la ficha
 └── USRDIR/
-    └── ship.cel       celda MWC1 de Morrowind (imperial_prison_ship)
+    └── ship.cel       la celda inicial (imperial_prison_ship), para la Meta 4/5
 ```
 
-`ship.cel` se obtiene de los datos de *The Elder Scrolls III: Morrowind* a través de un
-paquete de datos compatible con MWPSP. **Debes poseer el juego original.**
+`ship.cel` es **una única celda** copiada de `cells/02/` del paquete convertido. El
+ejecutable la busca en este orden dentro de la consola:
 
-Si `pkgfiles/` está vacío, `make pkg` sigue generando el PKG (el ejecutable corre y dibuja
-el triángulo de fallback), pero sin la celda ni la presentación del juego.
+```
+/dev_hdd0/game/MORR0004_/USRDIR/ship.cel
+/dev_hdd0/game/MORR0004_/ship.cel
+ship.cel
+```
+
+Si no la encuentra, el programa **arranca igual** y dibuja el triángulo rojo de fallback —
+útil para verificar que el RSX y el bucle principal viven sin necesidad de la celda.
+
+`ICON0` / `PIC1` / `SND0` son opcionales: si faltan, `make pkg` sigue generando el PKG y
+solo cambia la presentación en el XMB.
+
+---
+
+### Qué datos consume cada meta
+
+| Meta | Datos necesarios | ¿Dónde viven? |
+|------|------------------|---------------|
+| 1–3 | ninguno | — |
+| 4–5 | `cells/02/imperial_prison_ship.cel` | **dentro del PKG** (`USRDIR/ship.cel`) |
+| 6 | + `tex/**.ptx` (texturas de la celda) | `/dev_hdd0/openmorrowindps3/` |
+| 7 | + `ui/**.ptx`, `game_ui.json` | `/dev_hdd0/openmorrowindps3/` |
+| 8 | + `art/splash/`, `game.json` | `/dev_hdd0/openmorrowindps3/` |
+| 9 | + `cells/**`, `snd/**`, `music/**`, `fp/**`, `distant.bin`, `map*.ptx` | `/dev_hdd0/openmorrowindps3/` |
+
+Hoy (Meta 5) **solo se lee `ship.cel`**. Todo lo demás del paquete ya está convertida y
+esperando en la carpeta de datos; se va cableando meta a meta.
+
+---
+
+### Verificar que el paquete está bien
+
+Antes de copiar 584 MB a la consola, conviene validar el paquete en el host:
+
+```sh
+# 1. El manifest existe y es del perfil correcto
+python3 -c "import json;print(json.load(open('out/psp-data/manifest.json')))"
+
+# 2. La celda inicial se descodifica y tiene la forma esperada
+python3 - <<'PY'
+import zlib, struct
+d = open('out/psp-data/cells/02/imperial_prison_ship.cel','rb').read()
+assert d[:4] == b'MWC1', d[:4]
+raw = zlib.decompress(d[8:])
+ver, = struct.unpack_from('<I', raw, 4)
+print('MWC1 version', ver, 'descomprimido', len(raw), 'bytes')
+PY
+
+# 3. Conteos (del orden de los de la tabla de arriba)
+find out/psp-data/cells -name '*.cel' | wc -l
+find out/psp-data/tex   -name '*.ptx' | wc -l
+```
+
+Y en la consola, el log del port (`/dev_hdd0/openmorrowindps3.log`) reporta lo que de
+verdad carga:
+
+```
+SHIP: MWC1 v10 batches=117 verts=79955 indices=248682 tris=82894 textures=108 load=89ms
+SHIP: bounds min=(-342.6,-782.7,-171.9) max=(363.4,1651.3,385.2)
+```
+
+Si el `MWC1 version` no es 10 ni 11, o el `manifest.json` no es del perfil `psp`, regenera
+el paquete: el runtime lo rechaza a propósito en vez de fallar de forma confusa.
 
 ---
 

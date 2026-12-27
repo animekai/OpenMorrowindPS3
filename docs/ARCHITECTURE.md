@@ -139,11 +139,27 @@ memcpy(outClip + (outVerts+2)*4,   cp + i2*4, 4 * sizeof(float));
 
 Esto reduce un ~68% el trabajo de la PPU por frame.
 
-### 3.3 Culling
+### 3.3 Culling y recorte del frustum
 
-- **Near**: se descarta el vértice si `w <= 1.0`.
-- **Frustum**: se descarta el triángulo si los tres vértices están fuera de
-  `[-1, 1]` en X o en Y.
+El vertex se guarda en **clip-space sin dividir** (`x, y, z, w`). Después, por triángulo:
+
+1. **Camino rápido**: si los 3 vértices están dentro de los 6 planos, se dividen y se
+   emiten directamente (caso habitual cuando la cámara está lejos).
+2. **Recorte Sutherland–Hodgman** contra los 6 planos si algún vértice lo viola:
+
+```
+near   f =  w - NEAR        left    f =  x + w
+far    f =  FAR - w         right   f =  w - x
+bottom f =  y + w           top     f =  w - y
+```
+
+3. **Fan-triangulation** del polígono convexo resultante (máximo 9 vértices).
+
+> **Por qué es obligatorio recortar y no solo rechazar vértices:** un triángulo que
+> atraviesa el near plane (o los planos laterales, con la cámara dentro de la geometría)
+> tiene un vértice con `w` pequeño y `x`/`y` grandes. Dividir por ese `w` produce NDC de
+> centenas (medido: hasta **445**) y el RSX rasteriza un triángulo gigante que barre la
+> pantalla. El síntoma en consola era que "los polígonos se reescaneaban" al moverse.
 
 El resultado se loguea como `SHIP: frame=N tris=... culled=...` para poder medir el coste
 real de la geometría visible.

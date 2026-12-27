@@ -192,6 +192,95 @@ void shipCellBuildMvp(const ShipCamera& cam, float mvp[16])
             mvp[i*4 + j] = m.m[i][j];
 }
 
+/*
+ * Recorte completo del frustum (Sutherland-Hodgman contra los 6 planos).
+ *
+ * Sin esto, cualquier vertice con w pequeno pero x/y grandes produce NDC de
+ * centenas: el RSX rasteriza un triangulo gigante que barre la pantalla.
+ * Al estar quieto son siempre los mismos (estables) y al moverte cambian de
+ * vertice cada frame ("se reescanean"). Medido sobre el .cel real: hasta
+ * maxNDC ~445 con la camara dentro del casco.
+ *
+ * Planos (f = distancia con signo, dentro si f >= 0):
+ *   0 near    f =  w - NEAR
+ *   1 far     f =  FAR - w
+ *   2 left    f =  x + w
+ *   3 right   f =  w - x
+ *   4 bottom  f =  y + w
+ *   5 top     f =  w - y
+ *
+ * Un triangulo (3 verts) recortado por 6 planos produce como maximo 3+6 = 9
+ * vertices; se usa un buffer de 12 por margenes.
+ */
+#define SHIP_NEAR 1.0f
+#define SHIP_FAR  15000.0f
+#define SHIP_CLIP_MAXVERTS 12
+
+static inline float clipPlaneVal(const float* p, int plane)
+{
+    float w = p[3];
+    switch (plane) {
+        case 0:  return w - SHIP_NEAR;
+        case 1:  return SHIP_FAR - w;
+        case 2:  return p[0] + w;
+        case 3:  return w - p[0];
+        case 4:  return p[1] + w;
+        default: return w - p[1];
+    }
+}
+
+static inline bool clipInsideAll(const float* p)
+{
+    for (int plane = 0; plane < 6; plane++)
+        if (clipPlaneVal(p, plane) < 0.0f) return false;
+    return true;
+}
+
+static uint32_t clipPolyPlane(const float* in, uint32_t n, float* out, int plane)
+{
+    uint32_t m = 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const float* a = in + i*4;
+        const float* b = in + ((i + 1) % n)*4;
+        float fa = clipPlaneVal(a, plane);
+        float fb = clipPlaneVal(b, plane);
+        bool aIn = (fa >= 0.0f);
+        bool bIn = (fb >= 0.0f);
+        if (aIn) {
+            out[m*4 + 0] = a[0]; out[m*4 + 1] = a[1];
+            out[m*4 + 2] = a[2]; out[m*4 + 3] = a[3];
+            m++;
+        }
+        if (aIn != bIn) {
+            float t = fa / (fa - fb);
+            out[m*4 + 0] = a[0] + (b[0] - a[0]) * t;
+            out[m*4 + 1] = a[1] + (b[1] - a[1]) * t;
+            out[m*4 + 2] = a[2] + (b[2] - a[2]) * t;
+            out[m*4 + 3] = a[3] + (b[3] - a[3]) * t;
+            m++;
+        }
+    }
+    return m;
+}
+
+/* Devuelve el poligono recortado en out (maximo 9 verts) o 0 si desaparece */
+static uint32_t clipTriFrustum(const float* tri, float* out)
+{
+    float bufA[3*4];
+    float bufB[SHIP_CLIP_MAXVERTS*4];
+    for (int i = 0; i < 3*4; i++) bufA[i] = tri[i];
+    uint32_t n = 3;
+    float* src = bufA;
+    float* dst = bufB;
+    for (int plane = 0; plane < 6; plane++) {
+        n = clipPolyPlane(src, n, dst, plane);
+        if (n < 3) return 0;
+        float* tmp = src; src = dst; dst = tmp;
+    }
+    for (uint32_t i = 0; i < n*4; i++) out[i] = src[i];
+    return n;
+}
+
 bool shipCellProject(const ShipMesh& mesh, const float mvp[16],
                      float* outClip, uint32_t& outVerts, uint32_t& culledTris)
 {
@@ -201,46 +290,77 @@ bool shipCellProject(const ShipMesh& mesh, const float mvp[16],
 
     /* Scratch reutilizado entre frames (sin malloc/free por frame) */
     static float* cp = NULL;
-    static uint8_t* ok = NULL;
     static uint32_t scratchCap = 0;
     if (mesh.numVerts > scratchCap) {
         float* ncp = (float*)realloc(cp, (size_t)mesh.numVerts * 4 * sizeof(float));
-        uint8_t* nok = (uint8_t*)realloc(ok, mesh.numVerts);
-        if (!ncp || !nok) return false;
-        cp = ncp; ok = nok; scratchCap = mesh.numVerts;
+        if (!ncp) return false;
+        cp = ncp; scratchCap = mesh.numVerts;
     }
 
+    /* Clip-space SIN dividir (se guarda w); la division se hace ya recortado */
     for (uint32_t i = 0; i < mesh.numVerts; i++) {
         float x = mesh.worldPos[i*3 + 0];
         float y = mesh.worldPos[i*3 + 1];
         float z = mesh.worldPos[i*3 + 2];
         /* mvp guardado por FILAS: clip[row] = sum(mvp[row*4+col] * v[col]) */
-        float w = mvp[12]*x + mvp[13]*y + mvp[14]*z + mvp[15];
-        ok[i] = (w > 1.0f) ? 1 : 0;
-        if (!ok[i]) continue;
-        cp[i*4 + 0] = (mvp[0]*x + mvp[1]*y + mvp[2]*z  + mvp[3]) / w;
-        cp[i*4 + 1] = (mvp[4]*x + mvp[5]*y + mvp[6]*z  + mvp[7]) / w;
-        cp[i*4 + 2] = (mvp[8]*x + mvp[9]*y + mvp[10]*z + mvp[11]) / w;
-        cp[i*4 + 3] = 1.0f;
+        cp[i*4 + 0] = mvp[0]*x + mvp[1]*y + mvp[2]*z  + mvp[3];
+        cp[i*4 + 1] = mvp[4]*x + mvp[5]*y + mvp[6]*z  + mvp[7];
+        cp[i*4 + 2] = mvp[8]*x + mvp[9]*y + mvp[10]*z + mvp[11];
+        cp[i*4 + 3] = mvp[12]*x + mvp[13]*y + mvp[14]*z + mvp[15];
     }
+
+    float tri[3*4];                 /* triangulo de entrada en clip-space */
+    float poly[SHIP_CLIP_MAXVERTS*4]; /* poligono recortado */
+    float ndc[SHIP_CLIP_MAXVERTS*4];  /* poligono ya dividido por w */
 
     uint32_t maxTris = SHIP_MAX_TRIS_PER_FRAME ? SHIP_MAX_TRIS_PER_FRAME : mesh.numTris;
     for (uint32_t t = 0; t < mesh.numTris; t++) {
         uint32_t i0 = mesh.triIdx[t*3 + 0];
         uint32_t i1 = mesh.triIdx[t*3 + 1];
         uint32_t i2 = mesh.triIdx[t*3 + 2];
-        if (!ok[i0] || !ok[i1] || !ok[i2]) { culledTris++; continue; }
-        float x0 = cp[i0*4], x1 = cp[i1*4], x2 = cp[i2*4];
-        float y0 = cp[i0*4+1], y1 = cp[i1*4+1], y2 = cp[i2*4+1];
-        if ((x0 < -1 && x1 < -1 && x2 < -1) || (x0 > 1 && x1 > 1 && x2 > 1) ||
-            (y0 < -1 && y1 < -1 && y2 < -1) || (y0 > 1 && y1 > 1 && y2 > 1)) {
-            culledTris++; continue;
+
+        tri[0*4+0] = cp[i0*4+0]; tri[0*4+1] = cp[i0*4+1];
+        tri[0*4+2] = cp[i0*4+2]; tri[0*4+3] = cp[i0*4+3];
+        tri[1*4+0] = cp[i1*4+0]; tri[1*4+1] = cp[i1*4+1];
+        tri[1*4+2] = cp[i1*4+2]; tri[1*4+3] = cp[i1*4+3];
+        tri[2*4+0] = cp[i2*4+0]; tri[2*4+1] = cp[i2*4+1];
+        tri[2*4+2] = cp[i2*4+2]; tri[2*4+3] = cp[i2*4+3];
+
+        uint32_t pn;
+        if (clipInsideAll(tri + 0*4) && clipInsideAll(tri + 1*4) && clipInsideAll(tri + 2*4)) {
+            /* Camino rapido: triangulo enteramente dentro del frustum */
+            pn = 3;
+            for (int k = 0; k < 3; k++) {
+                float w = tri[k*4 + 3];
+                ndc[k*4 + 0] = tri[k*4 + 0] / w;
+                ndc[k*4 + 1] = tri[k*4 + 1] / w;
+                ndc[k*4 + 2] = tri[k*4 + 2] / w;
+                ndc[k*4 + 3] = 1.0f;
+            }
+        } else {
+            pn = clipTriFrustum(tri, poly);
+            if (pn < 3) { culledTris++; continue; }
+            /* Division perspectiva ya segura: todos los w >= SHIP_NEAR */
+            for (uint32_t k = 0; k < pn; k++) {
+                float w = poly[k*4 + 3];
+                ndc[k*4 + 0] = poly[k*4 + 0] / w;
+                ndc[k*4 + 1] = poly[k*4 + 1] / w;
+                ndc[k*4 + 2] = poly[k*4 + 2] / w;
+                ndc[k*4 + 3] = 1.0f;
+            }
         }
-        if ((outVerts / 3) >= maxTris) { culledTris++; continue; }
-        memcpy(outClip + outVerts*4, cp + i0*4, 4 * sizeof(float));
-        memcpy(outClip + (outVerts+1)*4, cp + i1*4, 4 * sizeof(float));
-        memcpy(outClip + (outVerts+2)*4, cp + i2*4, 4 * sizeof(float));
-        outVerts += 3;
+
+        /* Fan triangulation del poligono convexo recortado */
+        for (uint32_t k = 2; k < pn; k++) {
+            const float* a = ndc + 0;
+            const float* b = ndc + (k-1)*4;
+            const float* c = ndc + k*4;
+            if ((outVerts / 3) >= maxTris) { culledTris++; continue; }
+            memcpy(outClip + outVerts*4,       a, 4 * sizeof(float));
+            memcpy(outClip + (outVerts+1)*4,   b, 4 * sizeof(float));
+            memcpy(outClip + (outVerts+2)*4,   c, 4 * sizeof(float));
+            outVerts += 3;
+        }
     }
     return true;
 }
