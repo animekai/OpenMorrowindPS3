@@ -1,0 +1,35 @@
+# Build artifacts
+build/
+*.o
+*.elf
+*.self
+*.fake.self
+*.map
+*.pkg
+*.gnpdrm.pkg
+
+# Assets del PKG (data del juego / arte), no se versionan
+pkgfiles/ICON0.PNG
+pkgfiles/PIC1.PNG
+pkgfiles/SND0.AT3
+pkgfiles/USRDIR/
+
+# Backups locales
+backups/
+
+# Logs de la consola / del tool
+*.log
+logs/
+
+# Editores / SO
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Privado: nunca subir
+AGENTS.md
+agents.md
+opencode.json
+.env
