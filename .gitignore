@@ -29,7 +29,9 @@ logs/
 Thumbs.db
 
 # Privado: nunca subir
-AGENTS.md
-agents.md
-opencode.json
 .env
+.env.*
+*.env
+credentials*
+*.pem
+*.key
